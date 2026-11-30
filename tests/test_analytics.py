@@ -2,11 +2,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from evtol_analytics.loader import discharge_segments, load_cycling
-from evtol_analytics.metrics import capacity_fade, integrate, quality_flags, summarise_cell
+from evtol_analytics.loader import discharge_segments, load_cycling, load_impedance
+from evtol_analytics.metrics import (capacity_fade, integrate, quality_flags,
+                                     step_response, summarise_cell)
 from evtol_analytics.report import main
 
-from .synthetic import RESISTANCE, cell_file
+from .synthetic import RESISTANCE, capacity_test, cell_file, mission, phase
 
 
 @pytest.fixture()
@@ -76,5 +77,51 @@ def test_command_line_writes_outputs(path, tmp_path):
     out = tmp_path / "out"
     main([str(path), "--out", str(out)])
     for name in ("SYN01_cycles.csv", "SYN01_capacity_tests.csv", "SYN01_trends.png",
-                 "overview.md"):
+                 "overview.md", "comparison.png"):
         assert (out / name).stat().st_size > 0
+
+
+def test_step_recorded_over_two_samples_is_one_step():
+    """Pattern seen in real files: an intermediate sample at a repeated time stamp."""
+    current = np.array([-15.0, -15.0, -9.5, -4.0, -4.0])
+    segment = pd.DataFrame({"time_s": [0.0, 1.0, 1.0, 2.0, 3.0], "I_mA": current * 1000,
+                            "Ecell_V": 3.8 + current * 0.02})
+    resistance, interval = step_response(segment)
+    assert resistance == pytest.approx(0.02)
+    assert interval == pytest.approx(1.0)
+
+
+def test_step_interval_is_reported_for_slower_sampling():
+    current = np.array([-15.0, -15.0, -4.0, -4.0])
+    segment = pd.DataFrame({"time_s": [0.0, 10.0, 20.0, 30.0], "I_mA": current * 1000,
+                            "Ecell_V": 3.8 + current * 0.02})
+    assert step_response(segment)[1] == pytest.approx(10.0)
+
+
+def test_block_with_test_and_mission_reports_both(tmp_path):
+    parts = [capacity_test(0, 0), mission(20000, 0)]
+    parts.insert(1, phase(18010, 60, 0.0, step=10.0).assign(cycleNumber=0))
+    file = tmp_path / "both.csv"
+    pd.concat(parts, ignore_index=True).to_csv(file, index=False)
+    summary = summarise_cell(load_cycling(file))
+    assert list(summary["kind"]) == ["capacity_test", "mission"]
+
+
+def test_counter_cross_check(tmp_path):
+    frame = mission(0, 1).reset_index(drop=True)
+    charge = -frame["I_mA"] * frame["time_s"].diff().fillna(0) / 3600
+    file = tmp_path / "counter.csv"
+    frame.assign(QDischarge_mA_h=charge.cumsum()).to_csv(file, index=False)
+    summary = summarise_cell(load_cycling(file))
+    assert abs(summary["counter_difference_pct"].iloc[0]) < 1.0
+
+
+def test_voltage_limit_is_detected(summary):
+    assert not summary.loc[summary["kind"] == "mission", "ended_at_voltage_limit"].any()
+
+
+def test_impedance_file_is_read(tmp_path):
+    file = tmp_path / "X_impedance.csv"
+    file.write_text("20%_1_second,20%_30_second,60%_1_second,60%_30_second,cycle numbers\n"
+                    "0.02,0.04,0.02,0.03,1\n")
+    assert load_impedance(file)["cycle numbers"].tolist() == [1]
